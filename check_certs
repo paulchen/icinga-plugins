@@ -1,26 +1,397 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Discover local TLS certificates from Apache, Dovecot, Postfix, NRPE and Icinga 2.
+# Intended for Debian-style installation paths. Configuration files must be
+# readable by the plugin user (Apache's config test uses sudo); restricted
+# certificate files are opened via `sudo -n openssl`.
 
-# for nagios-nrpe-server:
-# command[check_certs]=/opt/icinga/check_certs /etc/icinga/certlist
-# /etc/icinga/certlist contains a list of SSL certificates, one per line
-
-warning=1728000
-critical=864000
-for cert in `cat $1`; do
-	critical_state=0
-	warning_state=0
-
-	# check /etc/sudoers for this: nagios  ALL=(ALL:ALL) NOPASSWD: /usr/bin/openssl
-	sudo openssl x509 -in $cert -checkend $critical -out /dev/null || critical_state=1
-	sudo openssl x509 -in $cert -checkend $warning -out /dev/null || warning_state=1
-	if [ "$critical_state" -eq "1" ]; then
-		echo "Certificate $cert will expire shortly."
-		exit 2
-	fi
-	if [ "$warning_state" -eq "1" ]; then
-		echo "Certificate $cert will expire shortly."
-		exit 1
-	fi
+# Diagnostics are intentionally sent to stderr. The default Nagios/Icinga
+# plugin output on stdout remains unchanged without --debug.
+debug_enabled=0
+usage() {
+    printf 'Usage: %s [--debug|-d] [--help|-h]\n' "${0##*/}"
+}
+for arg in "$@"; do
+    case $arg in
+        --debug|-d) debug_enabled=1 ;;
+        --help|-h) usage; exit 0 ;;
+        *) printf 'UNKNOWN - unsupported argument: %s\n' "$arg"; usage >&2; exit 3 ;;
+    esac
 done
-echo "None of the certificates will expire shortly."
 
+debug() {
+    (( debug_enabled )) || return 0
+    printf 'DEBUG - %s\n' "$*" >&2
+}
+
+warning=${WARNING_SECONDS:-1728000}   # 20 days
+critical=${CRITICAL_SECONDS:-864000}  # 10 days
+
+if [[ ! $warning =~ ^[0-9]+$ || ! $critical =~ ^[0-9]+$ ]] ||
+   (( warning < critical )); then
+    echo 'UNKNOWN - invalid warning/critical intervals'
+    exit 3
+fi
+debug "Thresholds: WARNING at $warning seconds; CRITICAL at $critical seconds"
+
+unknown() {
+    printf 'UNKNOWN - %s\n' "$*"
+    exit 3
+}
+
+# Absence means "not installed"; broken symlinks count as configured.
+configured() { [[ -e $1 || -L $1 ]]; }
+
+require_readable() {
+    [[ -f $1 && -r $1 ]] || unknown "Cannot read configuration: $1"
+    # -r is not enough in every situation; actually open/read it.
+    cat -- "$1" > /dev/null 2>&1 || unknown "Cannot read configuration: $1"
+}
+
+trim() {
+    REPLY=$1
+    REPLY="${REPLY#"${REPLY%%[![:space:]]*}"}"
+    REPLY="${REPLY%"${REPLY##*[![:space:]]}"}"
+}
+
+# Track distinct PEM files without performing word splitting or glob expansion.
+declare -a certs=()
+declare -A owners=()
+add_cert() {
+    local owner=$1 path=$2
+    trim "$path"; path=$REPLY
+    [[ $path == \"*\" && $path == *\" ]] && path=${path:1:${#path}-2}
+    [[ $path == \'*\' && $path == *\' ]] && path=${path:1:${#path}-2}
+    trim "$path"; path=$REPLY
+    [[ -z $path || $path == none ]] && return 0
+    [[ $path == /* ]] || unknown "$owner: non-absolute or unresolved certificate path: $path"
+    if [[ ! -v 'owners[$path]' ]]; then
+        certs+=("$path")
+        owners["$path"]=$owner
+        debug "$owner: found certificate file $path"
+    else
+        debug "$owner: certificate file already discovered: $path"
+    fi
+}
+
+# Apache: parse only files actually included by the running configuration.
+apache_main=${APACHE_MAIN:-/etc/apache2/apache2.conf}
+if configured "$apache_main"; then
+    debug "Apache: configuration found at $apache_main"
+    require_readable "$apache_main"
+    # Apache's config test may access restricted error-log directories.  Run
+    # only this one read-only diagnostics command via a restricted sudoers rule,
+    # without granting the nagios user permission to read Apache's logs.
+    apache_ctl=${APACHE_CTL:-/usr/sbin/apache2ctl}
+    [[ -x $apache_ctl ]] || unknown "Apache is configured but $apache_ctl is unavailable"
+    command -v sudo >/dev/null 2>&1 || unknown 'Apache is configured but sudo is missing'
+    debug "Apache: invoking sudo -n $apache_ctl -t -D DUMP_INCLUDES"
+    if ! dump=$(sudo -n "$apache_ctl" -t -D DUMP_INCLUDES 2>&1); then
+        unknown "Cannot parse Apache configuration: $dump"
+    fi
+    [[ $dump == *'Included configuration files:'* ]] || unknown 'Apache did not report included configuration files'
+    declare -A seen_apache=()
+    apache_files=0
+    shopt -s nocasematch
+    while IFS= read -r line; do
+        if [[ $line =~ ^[[:space:]]*\([0-9*]+\)[[:space:]]+(.+)$ ]]; then
+            config=${BASH_REMATCH[1]}
+            [[ -v 'seen_apache[$config]' ]] && continue
+            seen_apache["$config"]=1
+            ((apache_files+=1))
+            debug "Apache: inspecting included configuration $config"
+            require_readable "$config"
+            while IFS= read -r entry || [[ -n $entry ]]; do
+                [[ $entry =~ ^[[:space:]]*# ]] && continue
+                if [[ $entry =~ ^[[:space:]]*SSLCertificateFile[[:space:]]+(.+)$ ]]; then
+                    value=${BASH_REMATCH[1]}
+                    # Accept an unquoted path or a quoted path, optionally followed by a comment.
+                    if [[ $value =~ ^\"([^\"]+)\" ]]; then
+                        add_cert Apache "${BASH_REMATCH[1]}"
+                    elif [[ $value =~ ^\'([^\']+)\' ]]; then
+                        add_cert Apache "${BASH_REMATCH[1]}"
+                    else
+                        add_cert Apache "${value%%[[:space:]#]*}"
+                    fi
+                fi
+            done < "$config"
+        fi
+    done <<< "$dump"
+    shopt -u nocasematch
+    (( apache_files > 0 )) || unknown "Apache did not enumerate any configuration files"
+else
+    debug "Apache: not configured ($apache_main missing)"
+fi
+
+# Dovecot: doveconf resolves !include files and prints nested local_name,
+# protocol and local sections. Both 2.3 and 2.4 settings are supported.
+dovecot_main=${DOVECOT_MAIN:-/etc/dovecot/dovecot.conf}
+if configured "$dovecot_main"; then
+    debug "Dovecot: configuration found at $dovecot_main"
+    require_readable "$dovecot_main"
+    command -v doveconf >/dev/null 2>&1 || unknown 'Dovecot is configured but doveconf is missing'
+    if ! dump=$(doveconf -n 2>&1); then
+        unknown "Cannot parse Dovecot configuration: $dump"
+    fi
+    while IFS= read -r line; do
+        if [[ $line =~ ^[[:space:]]*(ssl_cert|ssl_alt_cert|ssl_server_cert_file|ssl_server_alt_cert_file)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            value=${BASH_REMATCH[2]}
+            trim "$value"; value=$REPLY
+            # Dovecot <=2.3 prefixes file paths with '<'. Do not use doveconf -x:
+            # that would expand paths into certificate contents.
+            [[ $value == \<* ]] && value=${value:1}
+            add_cert Dovecot "$value"
+        fi
+    done <<< "$dump"
+else
+    debug "Dovecot: not configured ($dovecot_main missing)"
+fi
+
+# Postfix: postconf expands main.cf values (including $variables). Include
+# master.cf service-specific overrides as well as main.cf certificates.
+postfix_main=${POSTFIX_MAIN:-/etc/postfix/main.cf}
+if configured "$postfix_main"; then
+    debug "Postfix: configuration found at $postfix_main"
+    require_readable "$postfix_main"
+    command -v postconf >/dev/null 2>&1 || unknown 'Postfix is configured but postconf is missing'
+    for side in smtpd smtp; do
+        chain_var=${side}_tls_chain_files
+        if ! value=$(postconf -hx "$chain_var" 2>&1); then
+            unknown "Cannot read Postfix setting $chain_var: $value"
+        fi
+        trim "$value"; value=$REPLY
+        if [[ -n $value ]]; then
+            # The list uses commas and/or whitespace as separators.
+            value=${value//,/ }
+            read -r -a paths <<< "$value"
+            for path in "${paths[@]}"; do add_cert Postfix "$path"; done
+        else
+            for suffix in cert_file eccert_file dcert_file; do
+                param=${side}_tls_${suffix}
+                if ! value=$(postconf -hx "$param" 2>&1); then
+                    unknown "Cannot read Postfix setting $param: $value"
+                fi
+                add_cert Postfix "$value"
+            done
+        fi
+    done
+
+    # Service-level -o overrides in master.cf. Values with $variables should
+    # be expanded by postconf; refuse unresolved values instead of skipping.
+    if ! dump=$(postconf -P -x 2>&1); then
+        unknown "Cannot read Postfix master.cf overrides: $dump"
+    fi
+    while IFS= read -r line; do
+        [[ $line == *=* ]] || continue
+        param=${line%%=*}; value=${line#*=}
+        param=${param##*/}
+        case $param in
+            smtpd_tls_chain_files|smtp_tls_chain_files)
+                value=${value//,/ }
+                read -r -a paths <<< "$value"
+                for path in "${paths[@]}"; do add_cert Postfix "$path"; done
+                ;;
+            smtpd_tls_cert_file|smtpd_tls_eccert_file|smtpd_tls_dcert_file|\
+            smtp_tls_cert_file|smtp_tls_eccert_file|smtp_tls_dcert_file)
+                add_cert Postfix "$value"
+                ;;
+        esac
+    done <<< "$dump"
+else
+    debug "Postfix: not configured ($postfix_main missing)"
+fi
+
+# NRPE: recursively follow include= and include_dir=, tracking visited files.
+declare -A seen_nrpe=()
+parse_nrpe() {
+    local config=$1 line key value dir files child
+    config=$(readlink -f -- "$config") || unknown "Cannot resolve NRPE configuration: $1"
+    [[ -v 'seen_nrpe[$config]' ]] && return 0
+    seen_nrpe["$config"]=1
+    debug "NRPE: inspecting configuration $config"
+    require_readable "$config"
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*# ]] && continue
+        [[ $line == *=* ]] || continue
+        key=${line%%=*}; value=${line#*=}
+        trim "$key"; key=$REPLY
+        value=${value%%#*}; trim "$value"; value=$REPLY
+        case $key in
+            ssl_cert_file) add_cert NRPE "$value" ;;
+            include)
+                [[ -n $value ]] || unknown "$config: empty include"
+                [[ $value == /* ]] || value="$(dirname -- "$config")/$value"
+                parse_nrpe "$value"
+                ;;
+            include_dir)
+                [[ -n $value ]] || unknown "$config: empty include_dir"
+                [[ $value == /* ]] || value="$(dirname -- "$config")/$value"
+                [[ -d $value && -r $value && -x $value ]] || unknown "Cannot read NRPE include directory: $value"
+                if ! files=$(find -L "$value" -type f -name '*.cfg' -print 2>&1); then
+                    unknown "Cannot enumerate NRPE include directory: $files"
+                fi
+                while IFS= read -r child; do
+                    [[ -n $child ]] && parse_nrpe "$child"
+                done <<< "$files"
+                ;;
+        esac
+    done < "$config"
+}
+
+for nrpe_main in "${NRPE_MAIN:-/etc/nagios/nrpe.cfg}" /usr/local/nagios/etc/nrpe.cfg; do
+    if configured "$nrpe_main"; then
+        parse_nrpe "$nrpe_main"
+    else
+        debug "NRPE: not configured at $nrpe_main"
+    fi
+done
+
+# Icinga 2: only monitor the local API/cluster certificate when enabled.
+icinga_main=${ICINGA_MAIN:-/etc/icinga2/icinga2.conf}
+icinga_api=${ICINGA_API:-/etc/icinga2/features-enabled/api.conf}
+icinga_certs=${ICINGA_CERTS:-/var/lib/icinga2/certs}
+if configured "$icinga_main"; then
+    debug "Icinga 2: configuration found at $icinga_main"
+    require_readable "$icinga_main"
+    if configured "$icinga_api"; then
+        debug "Icinga 2: API feature enabled ($icinga_api)"
+        require_readable "$icinga_api"
+        command -v icinga2 >/dev/null 2>&1 || unknown 'Icinga 2 is configured but icinga2 is missing'
+        # Icinga's CLI can print warnings before the variable value, such as
+        # an RLIMIT_NPROC warning containing the quoted text "Operation not permitted".
+        # Do not treat the first quoted string in the combined output as NodeName!
+        if ! node_output=$(icinga2 variable get NodeName 2>&1); then
+            debug "Icinga 2: variable get NodeName failed: $node_output"
+            unknown "Cannot determine Icinga 2 NodeName (icinga2 variable get failed)"
+        fi
+        debug "Icinga 2: raw NodeName output: $node_output"
+
+        # Only accept a complete line containing a valid node name, either
+        # quoted or unquoted. Diagnostic lines will not match this pattern.
+        node=''
+        while IFS= read -r line; do
+            trim "$line"; line=$REPLY
+            if [[ $line =~ ^\"([A-Za-z0-9_.-]+)\"$ ]]; then
+                candidate=${BASH_REMATCH[1]}
+            elif [[ $line =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                candidate=$line
+            else
+                continue
+            fi
+            [[ -z $node ]] || unknown "Ambiguous Icinga 2 NodeName output"
+            node=$candidate
+        done <<< "$node_output"
+        [[ -n $node && $node != . && $node != .. ]] || unknown "Cannot parse a valid Icinga 2 NodeName (use --debug for CLI output)"
+        debug "Icinga 2: resolved NodeName: $node"
+        add_cert 'Icinga 2' "$icinga_certs/$node.crt"
+    else
+        debug "Icinga 2: API feature not configured ($icinga_api missing)"
+    fi
+else
+    debug "Icinga 2: not configured ($icinga_main missing)"
+fi
+
+# The certificate file may contain a chain, or even multiple keys/certificates
+# (Postfix's *_tls_chain_files). The plugin user may not be allowed to read
+# these files. Have a privileged OpenSSL process read the original file and
+# convert its X.509 certificates to PKCS#7. Only PUBLIC certificates, never
+# private keys, are emitted and stored in the plugin-owned temporary directory.
+# Then split and check each X.509 certificate individually.
+debug "Discovery complete: ${#certs[@]} distinct certificate file(s)"
+(( ${#certs[@]} > 0 )) || { echo 'OK - no configured certificates found'; exit 0; }
+command -v sudo >/dev/null 2>&1 || unknown 'sudo is required to inspect configured certificates'
+umask 077
+workdir=$(mktemp -d) || unknown 'Cannot create temporary directory'
+cleanup_workdir() {
+    debug "Removing temporary directory $workdir"
+    rm -rf -- "$workdir"
+}
+trap cleanup_workdir EXIT
+# Convert catchable termination signals to a normal exit so EXIT cleanup runs.
+trap 'exit 3' HUP INT TERM
+debug "Temporary directory: $workdir"
+state=0
+checked=0
+messages=()
+file_no=0
+for cert in "${certs[@]}"; do
+    # Do not check -r/-f here: those tests run as the unprivileged plugin user,
+    # who may legitimately be unable to stat/read a private Postfix PEM bundle.
+    # Let sudo OpenSSL attempt the read and report errors as UNKNOWN instead.
+    ((file_no+=1))
+    mkdir -- "$workdir/$file_no" || unknown 'Cannot create temporary directory'
+    debug "Checking ${owners[$cert]} certificate file (via sudo openssl): $cert"
+    errfile="$workdir/$file_no/openssl.err"
+    pkcs7="$workdir/$file_no/certs.p7b"
+    bundle="$workdir/$file_no/certs.pem"
+
+    # OpenSSL's PKCS#7 converter accepts PEM files containing private keys
+    # interleaved with certs, but outputs only the X.509 certificates.
+    if ! sudo -n openssl crl2pkcs7 -nocrl -certfile "$cert" > "$pkcs7" 2> "$errfile"; then
+        error=$(< "$errfile")
+        debug "  OpenSSL error: $error"
+        unknown "Cannot read or parse certificate file: $cert (${owners[$cert]})"
+    fi
+    if ! sudo -n openssl pkcs7 -in "$pkcs7" -print_certs > "$bundle" 2> "$errfile"; then
+        error=$(< "$errfile")
+        debug "  OpenSSL error: $error"
+        unknown "Cannot extract PEM certificates from: $cert (${owners[$cert]})"
+    fi
+    if ! count=$(awk -v dest="$workdir/$file_no" '
+        /^-----BEGIN CERTIFICATE-----$/ { in_cert=1; count++; filename=sprintf("%s/%d.pem", dest, count) }
+        in_cert { print > filename }
+        /^-----END CERTIFICATE-----$/ { if (in_cert) { close(filename); in_cert=0 } }
+        END { if (in_cert || !count) exit 1; print count }
+    ' "$bundle" 2> "$errfile"); then
+        error=$(< "$errfile")
+        debug "  PEM extraction error: $error"
+        unknown "Cannot parse extracted PEM certificates: $cert (${owners[$cert]})"
+    fi
+    debug "  Found $count PEM certificate(s)"
+    for ((i=1; i<=count; i++)); do
+        pem="$workdir/$file_no/$i.pem"
+        if ! sudo -n openssl x509 -in "$pem" -noout -enddate > /dev/null 2> "$errfile"; then
+            error=$(< "$errfile")
+            debug "  OpenSSL error: $error"
+            unknown "Invalid X.509 certificate in $cert (certificate $i)"
+        fi
+        ((checked+=1))
+        debug "  Certificate #$i of $count:"
+        if (( debug_enabled )); then
+            if ! details=$(sudo -n openssl x509 -in "$pem" -noout -subject -issuer -enddate 2>&1); then
+                unknown "Cannot inspect X.509 certificate in $cert (certificate $i): $details"
+            fi
+            while IFS= read -r detail; do
+                debug "    $detail"
+            done <<< "$details"
+        fi
+        if ! sudo -n openssl x509 -in "$pem" -noout -checkend "$critical" > /dev/null 2> "$errfile"; then
+            # A negative result from checkend normally means expiry; re-run an
+            # ordinary read to distinguish it from a sudo/OpenSSL read error.
+            if ! sudo -n openssl x509 -in "$pem" -noout -enddate > /dev/null 2> "$errfile"; then
+                unknown "Cannot check expiry of X.509 certificate in $cert (certificate $i)"
+            fi
+            state=2
+            debug "    Status: CRITICAL (expires within $critical seconds)"
+            messages+=("${owners[$cert]}: $cert (#$i) expires within $critical seconds")
+        elif ! sudo -n openssl x509 -in "$pem" -noout -checkend "$warning" > /dev/null 2> "$errfile"; then
+            if ! sudo -n openssl x509 -in "$pem" -noout -enddate > /dev/null 2> "$errfile"; then
+                unknown "Cannot check expiry of X.509 certificate in $cert (certificate $i)"
+            fi
+            ((state < 1)) && state=1
+            debug "    Status: WARNING (expires within $warning seconds)"
+            messages+=("${owners[$cert]}: $cert (#$i) expires within $warning seconds")
+        else
+            debug "    Status: OK (valid for more than $warning seconds)"
+        fi
+    done
+done
+
+debug "Checks complete: $checked X.509 certificate(s) checked across ${#certs[@]} file(s); exit status $state"
+if (( state == 0 )); then
+    printf 'OK - %d certificate(s) checked in %d file(s)\n' "$checked" "${#certs[@]}"
+else
+    if (( state == 2 )); then label=CRITICAL; else label=WARNING; fi
+    joined=$(printf '%s; ' "${messages[@]}")
+    printf '%s - %s\n' "$label" "${joined%; }"
+fi
+exit "$state"
