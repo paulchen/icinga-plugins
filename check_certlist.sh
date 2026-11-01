@@ -52,26 +52,46 @@ for FILE in $DIRECTORY/port_*; do
 
 	PORT=`echo $FILE | sed -e "s/^.*_//g";`
 
-	for HOST in `cat $FILE|grep -v '^#'`; do
-		PARAMS=""
-		if [ "$DEBUG" -eq 1 ]; then
-			log Checking $HOST:$PORT...
-			PARAMS="-v -d"
-		fi
-		RESULT=`bash $SCRIPT -H $HOST -p $PORT -w $WARNING_DAYS -c $CRITICAL_DAYS --temp "$TMPDIR" $PARAMS`
-		ERRORCODE=$?
-		if [ "$DEBUG" -eq 1 ]; then
-			log "Error Code: $ERRORCODE, $RESULT"
-		fi	
+	if [[ ! "$PORT" =~ ^[0-9]+$ ]]; then
+		echo "Port $PORT is invalid"
+		exit 3
+	fi
 
-		if [ "$ERRORCODE" -gt 0 ]; then
-			if [ "$ERRORCODE" -gt "$STATUS" ]; then
-				STATUS=$ERRORCODE
+	if [[ ! -f "$FILE" ]] || ! exec {fd}< "$FILE"; then
+		echo "Cannot open file: $FILE"
+		exit 3
+	fi
+
+	while IFS= read -r -u "$fd" line || [[ -n "$line" ]]; do
+		# Skip comment lines
+		[[ "$line" =~ ^[[:space:]]*# ]] && continue
+
+		# Split line into hostnames
+		read -r -a HOSTS <<< "$line"
+
+		for HOST in "${HOSTS[@]}"; do
+			PARAMS=""
+			if [ "$DEBUG" -eq 1 ]; then
+				log "Checking $HOST:$PORT..."
+#				PARAMS="-v -d"
 			fi
+			RESULT=`bash $SCRIPT -H $HOST -p $PORT -w $WARNING_DAYS -c $CRITICAL_DAYS --temp "$TMPDIR" $PARAMS`
+			ERRORCODE=$?
+			if [ "$DEBUG" -eq 1 ]; then
+				log "Error Code: $ERRORCODE, $RESULT"
+			fi	
 
-			echo -n "$HOST:$PORT - $RESULT; "
-		fi
+			if [ "$ERRORCODE" -gt 0 ]; then
+				if [ "$ERRORCODE" -gt "$STATUS" ]; then
+					STATUS=$ERRORCODE
+				fi
+
+				echo -n "$HOST:$PORT - $RESULT; "
+			fi
+		done
 	done
+
+	exec {fd}<&-
 done
 
 if [ "$STATUS" -eq 0 ]; then
