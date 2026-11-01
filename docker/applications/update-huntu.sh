@@ -21,19 +21,16 @@ update huntu
 update huntu25
 update huntu24
 update huntu23
-
-if [ "$1" == "-f" ]; then
-	update huntu22
-	update huntu19
-	update huntu18
-	update huntu17
-	update huntu16
-	update huntu15
-	update huntu14
-	update huntu13
-	update huntu12
-	update huntu11
-	update huntu10
-	update huntu09
-fi
+update huntu22
+update huntu19
+update huntu18
+update huntu17
+update huntu16
+update huntu15
+update huntu14
+update huntu13
+update huntu12
+update huntu11
+update huntu10
+update huntu09
 
