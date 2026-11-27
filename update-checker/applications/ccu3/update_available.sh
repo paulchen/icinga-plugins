@@ -1,3 +1,6 @@
 #!/bin/bash
-wget https://homematic-ip.com/de/downloads -q -O - | grep 'Firmware Smart Home Zentrale CCU3' | sed -e 's/<[^>]*>//g' | sed -E 's/^.*, //;s/(Aktuelle )?Version //i' | sort -Vr | head -n 1
+
+curl -fsSL 'https://ccu3-update.homematic.com/firmware/download?cmd=js_check_version&serial=0&product=HM-CCU3' |
+	    sed -nE "s/.*setLatestVersion\('([^']+)'.*/\1/p"
+echo ""
 
