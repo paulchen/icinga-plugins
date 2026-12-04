@@ -11,7 +11,17 @@ STATUS=$?
 
 COUNT=`grep -c 'update available' /tmp/docker-versioned.tmp`
 
-echo "$COUNT update(s) available"
+if [ "$COUNT" -eq "0" ]; then
+	echo "No update available"
+else
+	if [ "$COUNT" -eq "1" ]; then
+		echo -n "1 update available: "
+	else
+		echo -n "$COUNT update(s) available: "
+	fi
+	grep 'update available' /tmp/docker-versioned.tmp | sed -e 's/^.*\///;s/:.*$//' | sort | uniq | tr '\n' ', ' | sed -e 's/,$//'
+	echo ""
+fi
 
 cat /tmp/docker-versioned.tmp
 
